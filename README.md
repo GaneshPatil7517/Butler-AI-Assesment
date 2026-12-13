@@ -48,3 +48,14 @@ Environment variables:
 - `GEMINI_API_KEY` — Your Google Gemini API key (keep private; never commit `.env`).
 - `GEMINI_MODEL` — Optional, defaults to `gemini-3.5-flash-lite`.
 - `DATABASE_PATH` — Optional SQLite path (defaults to `backend/housekeeping.db`).
+
+## CI/CD (GitHub Actions)
+
+- **CI ([.github/workflows/ci.yml](.github/workflows/ci.yml))**: Runs on every push and pull request to `main`:
+  - Backend unit/API tests (`pytest`)
+  - Frontend typecheck and production build (`vue-tsc -b && vite build`)
+  - Full multi-stage `docker build` verification
+- **CD to AWS ([.github/workflows/deploy-aws.yml](.github/workflows/deploy-aws.yml))**: Builds and pushes the image to Amazon ECR and triggers an AWS App Runner deployment.
+  - Trigger manually via **Actions → Deploy to AWS → Run workflow**, or set repository variable `ENABLE_AWS_DEPLOY=true` to auto-deploy on `main`.
+  - Required GitHub **Secrets**: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`
+  - Required GitHub **Variables**: `AWS_REGION` (e.g. `ap-south-1`), `ECR_REPOSITORY` (e.g. `butler-housekeeping`), and optional `APPRUNNER_SERVICE_ARN`.
