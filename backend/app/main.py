@@ -1,10 +1,11 @@
+import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Union
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -42,6 +43,7 @@ from app.services.housekeeping import (
     mark_room_cleaned,
     update_task_status,
 )
+from app.services.realtime import BoardBroadcaster, sse_headers
 
 
 class JsonlEventsIn(BaseModel):
@@ -53,9 +55,11 @@ def create_app(
     gemini_caller: GeminiCaller = call_gemini,
 ) -> FastAPI:
     settings = settings_override or get_settings()
+    broadcaster = BoardBroadcaster()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        broadcaster.bind_loop(asyncio.get_running_loop())
         init_db(settings.resolved_db_path)
         yield
 
@@ -66,6 +70,7 @@ def create_app(
     )
     app.state.settings = settings
     app.state.gemini_caller = gemini_caller
+    app.state.broadcaster = broadcaster
 
     app.add_middleware(
         CORSMiddleware,
@@ -97,6 +102,14 @@ def create_app(
         finally:
             conn.close()
 
+    @app.get("/api/board/stream")
+    async def api_stream_board():
+        return StreamingResponse(
+            app.state.broadcaster.subscribe(),
+            media_type="text/event-stream",
+            headers=sse_headers(),
+        )
+
     @app.get("/api/rooms", response_model=list[RoomOut])
     def api_list_rooms():
         conn = connect(app.state.settings.resolved_db_path)
@@ -116,23 +129,31 @@ def create_app(
     @app.patch("/api/rooms/{room_number}/cleaner", response_model=RoomOut)
     def api_assign_cleaner(room_number: str, body: AssignCleanerIn):
         with transaction(app.state.settings.resolved_db_path) as conn:
-            return assign_cleaner(conn, room_number, body.cleaner)
+            room = assign_cleaner(conn, room_number, body.cleaner)
+        app.state.broadcaster.publish("cleaner_assigned", room_number)
+        return room
 
     @app.post("/api/rooms/{room_number}/checkout", response_model=RoomOut)
     def api_checkout_room(room_number: str):
         with transaction(app.state.settings.resolved_db_path) as conn:
-            return checkout_room(conn, room_number)
+            room = checkout_room(conn, room_number)
+        app.state.broadcaster.publish("checkout", room_number)
+        return room
 
     @app.post("/api/rooms/{room_number}/cleaned", response_model=RoomOut)
     def api_mark_room_cleaned(room_number: str):
         with transaction(app.state.settings.resolved_db_path) as conn:
-            return mark_room_cleaned(conn, room_number)
+            room = mark_room_cleaned(conn, room_number)
+        app.state.broadcaster.publish("cleaned", room_number)
+        return room
 
     @app.post("/api/rooms/{room_number}/checkin", response_model=RoomOut)
     def api_checkin_room(room_number: str, body: CheckInIn | None = None):
         guest_name = body.guest_name if body else None
         with transaction(app.state.settings.resolved_db_path) as conn:
-            return checkin_room(conn, room_number, guest_name)
+            room = checkin_room(conn, room_number, guest_name)
+        app.state.broadcaster.publish("checkin", room_number)
+        return room
 
     @app.post("/api/rooms/{room_number}/tasks", response_model=RoomOut)
     def api_create_task(room_number: str, body: CreateTaskIn):
@@ -145,22 +166,28 @@ def create_app(
                 detail=body.detail,
                 source="staff",
             )
-            return get_room_or_404(conn, room_number)
+            room = get_room_or_404(conn, room_number)
+        app.state.broadcaster.publish("task_created", room_number)
+        return room
 
     @app.patch("/api/tasks/{task_id}", response_model=RoomOut)
     def api_update_task(task_id: int, body: UpdateTaskIn):
         with transaction(app.state.settings.resolved_db_path) as conn:
-            return update_task_status(conn, task_id, body.status)
+            room = update_task_status(conn, task_id, body.status)
+        app.state.broadcaster.publish("task_updated", room.room_number)
+        return room
 
     @app.post("/api/guest-requests", response_model=GuestRequestOut)
     async def api_submit_guest_request(body: GuestRequestIn):
-        return await submit_guest_request(
+        req = await submit_guest_request(
             db_path=app.state.settings.resolved_db_path,
             message=body.message,
             explicit_room=body.room_number,
             settings=app.state.settings,
             gemini_caller=app.state.gemini_caller,
         )
+        app.state.broadcaster.publish("guest_request", req.room_number)
+        return req
 
     @app.post(
         "/api/guest-requests/{request_id}/resolve",
@@ -168,7 +195,9 @@ def create_app(
     )
     def api_resolve_guest_request(request_id: int, body: ResolveReviewIn):
         with transaction(app.state.settings.resolved_db_path) as conn:
-            return resolve_guest_request(conn, request_id, body)
+            req = resolve_guest_request(conn, request_id, body)
+        app.state.broadcaster.publish("guest_request_resolved", req.room_number)
+        return req
 
     @app.post("/api/events", response_model=list[BookingEventOut])
     def api_process_events(
@@ -182,13 +211,17 @@ def create_app(
             events = payload
 
         with transaction(app.state.settings.resolved_db_path) as conn:
-            return [process_booking_event(conn, event) for event in events]
+            results = [process_booking_event(conn, event) for event in events]
+        app.state.broadcaster.publish("booking_events")
+        return results
 
     @app.post("/api/events/jsonl", response_model=list[BookingEventOut])
     def api_process_events_jsonl(payload: JsonlEventsIn):
         events = parse_events_text(payload.jsonl)
         with transaction(app.state.settings.resolved_db_path) as conn:
-            return [process_booking_event(conn, event) for event in events]
+            results = [process_booking_event(conn, event) for event in events]
+        app.state.broadcaster.publish("booking_events")
+        return results
 
     @app.post("/api/demo/reset", response_model=BoardOut)
     def api_reset_demo():
@@ -196,9 +229,11 @@ def create_app(
         reset_db(db_path)
         conn = connect(db_path)
         try:
-            return get_board(conn)
+            board = get_board(conn)
         finally:
             conn.close()
+        app.state.broadcaster.publish("demo_reset")
+        return board
 
     # Serve built Vue SPA when running in production / single-container Docker
     dist_dir = Path(__file__).resolve().parent.parent.parent / "frontend" / "dist"

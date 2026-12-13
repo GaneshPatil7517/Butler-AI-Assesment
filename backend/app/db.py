@@ -80,6 +80,7 @@ CREATE TABLE IF NOT EXISTS booking_events (
     event_id TEXT PRIMARY KEY,
     event_type TEXT NOT NULL CHECK (event_type IN ('checkout', 'checkin')),
     room_number TEXT NOT NULL,
+    guest_name TEXT,
     occurred_at TEXT NOT NULL,
     received_at TEXT NOT NULL,
     outcome TEXT NOT NULL CHECK (outcome IN ('applied', 'duplicate', 'stale_ignored')),
@@ -112,6 +113,12 @@ SEED_TASKS = [
 def init_db(db_path: Path) -> None:
     with transaction(db_path) as conn:
         conn.executescript(SCHEMA_SQL)
+        cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(booking_events);").fetchall()
+        }
+        if "guest_name" not in cols:
+            conn.execute("ALTER TABLE booking_events ADD COLUMN guest_name TEXT;")
         count = conn.execute("SELECT COUNT(*) FROM rooms").fetchone()[0]
         if count == 0:
             _insert_seed_data(conn)

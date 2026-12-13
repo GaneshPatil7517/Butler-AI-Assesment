@@ -218,3 +218,108 @@ def test_built_frontend_spa_is_served(tmp_path: Path):
         assert res.status_code == 200
         assert "Butler Housekeeping" in res.text
 
+
+def test_event_reconciliation_closes_stale_pms_task_on_newer_checkin(tmp_path: Path):
+    with make_client(tmp_path) as client:
+        res = client.post(
+            "/api/events",
+            json=[
+                {
+                    "event_id": "r1",
+                    "type": "checkout",
+                    "room": "101",
+                    "occurred_at": "2027-01-11T10:00:00Z",
+                },
+                {
+                    "event_id": "r2",
+                    "type": "checkin",
+                    "room": "101",
+                    "guest_name": "Neha Kapoor",
+                    "occurred_at": "2027-01-11T14:00:00Z",
+                },
+                {
+                    "event_id": "r3",
+                    "type": "checkout",
+                    "room": "101",
+                    "occurred_at": "2027-01-11T09:00:00Z",
+                },
+            ],
+        )
+        assert res.status_code == 200
+        assert [e["outcome"] for e in res.json()] == [
+            "applied",
+            "applied",
+            "stale_ignored",
+        ]
+        room_101 = client.get("/api/rooms/101").json()
+        assert room_101["status"] == "occupied"
+        assert room_101["guest_name"] == "Neha Kapoor"
+        open_pms_cleaning = [
+            t
+            for t in room_101["tasks"]
+            if t["kind"] == "cleaning" and t["source"] == "pms" and t["status"] == "open"
+        ]
+        assert len(open_pms_cleaning) == 0
+
+
+def test_sse_broadcaster_notifies_subscribers():
+    import asyncio
+    import json
+    from app.services.realtime import BoardBroadcaster
+
+    async def exercise():
+        broadcaster = BoardBroadcaster()
+        broadcaster.bind_loop(asyncio.get_running_loop())
+        stream = broadcaster.subscribe()
+        first = await anext(stream)
+        assert "event: connected" in first
+
+        broadcaster.publish("checkout", "101")
+        msg = await anext(stream)
+        assert msg.startswith("data: ")
+        payload = json.loads(msg.removeprefix("data: ").strip())
+        assert payload == {"reason": "checkout", "room_number": "101"}
+        await stream.aclose()
+
+    asyncio.run(exercise())
+
+
+def test_ai_eval_dataset_validates_with_runner(tmp_path: Path):
+    import asyncio
+    from evals.run_eval import evaluate_case, load_cases
+
+    cases = load_cases()
+    assert len(cases) >= 8
+
+    async def deterministic_caller(prompt, _rooms, _settings):
+        if "999" in prompt:
+            return {
+                "room_number": "999",
+                "confidence": "high",
+                "needs_review": False,
+                "review_reason": None,
+                "skip_cleaning_today": False,
+                "actions": [{"kind": "request", "title": "Extra blankets", "detail": ""}],
+                "summary": "Extra blankets for 999",
+            }
+        return {
+            "room_number": "104",
+            "confidence": "high",
+            "needs_review": False,
+            "review_reason": None,
+            "skip_cleaning_today": True,
+            "actions": [
+                {"kind": "request", "title": "Deliver extra towels", "detail": ""}
+            ],
+            "summary": "Deliver extra towels and skip cleaning",
+        }
+
+    settings = Settings(database_path=str(tmp_path / "unused.db"), gemini_api_key="test")
+    res_ok = asyncio.run(evaluate_case(cases[0], settings, deterministic_caller))
+    assert res_ok.passed is True
+
+    unknown_case = next(c for c in cases if c["id"] == "unknown_room_guard")
+    res_guard = asyncio.run(evaluate_case(unknown_case, settings, deterministic_caller))
+    assert res_guard.passed is True
+
+

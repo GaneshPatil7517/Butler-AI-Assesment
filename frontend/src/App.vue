@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { api } from './api'
 import EventsModal from './components/EventsModal.vue'
 import GuestRequestModal from './components/GuestRequestModal.vue'
@@ -265,8 +265,21 @@ function openReviewFromGuestModal() {
   reviewModalOpen.value = true
 }
 
+let eventStream: EventSource | null = null
+
 onMounted(() => {
   fetchBoard()
+  if (typeof EventSource !== 'undefined') {
+    eventStream = new EventSource('/api/board/stream')
+    eventStream.onmessage = () => {
+      fetchBoard(true)
+    }
+  }
+})
+
+onUnmounted(() => {
+  eventStream?.close()
+  eventStream = null
 })
 </script>
 

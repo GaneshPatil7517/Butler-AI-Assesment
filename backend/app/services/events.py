@@ -3,7 +3,7 @@ import json
 import sqlite3
 
 from app.db import utc_now_iso
-from app.models import BookingEventIn, BookingEventOut
+from app.models import BookingEventIn, BookingEventOut, RoomOut
 from app.services.housekeeping import (
     DomainError,
     ensure_open_cleaning_task,
@@ -72,6 +72,75 @@ def parse_events_text(raw_text: str) -> list[BookingEventIn]:
     return events
 
 
+def reconcile_room_from_events(
+    conn: sqlite3.Connection, room_number: str
+) -> RoomOut:
+    """Recompute a room's PMS-driven state from its immutable booking_events log."""
+    room = get_room_or_404(conn, room_number)
+    rows = conn.execute(
+        """
+        SELECT * FROM booking_events
+        WHERE room_number = ?
+        ORDER BY occurred_at ASC, rowid ASC
+        """,
+        (room_number,),
+    ).fetchall()
+
+    if not rows:
+        return room
+
+    winning = rows[-1]
+    now = utc_now_iso()
+    latest_at = winning["occurred_at"]
+
+    if winning["event_type"] == "checkout":
+        conn.execute(
+            """
+            UPDATE rooms
+            SET status = 'dirty',
+                guest_name = NULL,
+                skip_cleaning_today = 0,
+                last_booking_event_at = ?,
+                updated_at = ?
+            WHERE room_number = ?
+            """,
+            (latest_at, now, room_number),
+        )
+        ensure_open_cleaning_task(
+            conn,
+            room_number,
+            title="Turnover cleaning",
+            detail=f"Triggered by PMS checkout event {winning['event_id']}.",
+            source="pms",
+        )
+    else:
+        guest = winning["guest_name"].strip() if winning["guest_name"] else None
+        conn.execute(
+            """
+            UPDATE rooms
+            SET status = 'occupied',
+                guest_name = ?,
+                arriving_today = 0,
+                skip_cleaning_today = 0,
+                last_booking_event_at = ?,
+                updated_at = ?
+            WHERE room_number = ?
+            """,
+            (guest or "Checked-in Guest", latest_at, now, room_number),
+        )
+        # Close any stale PMS turnover cleaning task if a newer check-in won
+        conn.execute(
+            """
+            UPDATE tasks
+            SET status = 'done', completed_at = ?
+            WHERE room_number = ? AND kind = 'cleaning' AND source = 'pms' AND status = 'open'
+            """,
+            (now, room_number),
+        )
+
+    return get_room_or_404(conn, room_number)
+
+
 def process_booking_event(
     conn: sqlite3.Connection, event: BookingEventIn
 ) -> BookingEventOut:
@@ -94,78 +163,36 @@ def process_booking_event(
         )
 
     room = get_room_or_404(conn, event.room)
+    guest = event.guest_name.strip() if event.guest_name else None
 
+    is_stale = False
     if room.last_booking_event_at is not None:
         latest_dt = parse_utc_timestamp(room.last_booking_event_at)
         if occurred_dt <= latest_dt:
-            note = (
-                f"Out-of-order event ignored: occurred at {occurred_iso}, "
-                f"before/equal to latest room update ({room.last_booking_event_at})."
-            )
-            conn.execute(
-                """
-                INSERT INTO booking_events (
-                    event_id, event_type, room_number, occurred_at, received_at, outcome, note
-                ) VALUES (?, ?, ?, ?, ?, 'stale_ignored', ?)
-                """,
-                (event.event_id, event.type, event.room, occurred_iso, received_iso, note),
-            )
-            return BookingEventOut(
-                event_id=event.event_id,
-                event_type=event.type,
-                room_number=event.room,
-                occurred_at=occurred_iso,
-                received_at=received_iso,
-                outcome="stale_ignored",
-                note=note,
-            )
+            is_stale = True
 
-    if event.type == "checkout":
-        conn.execute(
-            """
-            UPDATE rooms
-            SET status = 'dirty',
-                guest_name = NULL,
-                skip_cleaning_today = 0,
-                last_booking_event_at = ?,
-                updated_at = ?
-            WHERE room_number = ?
-            """,
-            (occurred_iso, received_iso, event.room),
+    if is_stale:
+        note = (
+            f"Out-of-order event recorded in log: occurred at {occurred_iso}, "
+            f"earlier than latest room update ({room.last_booking_event_at})."
         )
-        ensure_open_cleaning_task(
-            conn,
-            event.room,
-            title="Turnover cleaning",
-            detail=f"Triggered by PMS checkout event {event.event_id}.",
-            source="pms",
-        )
-        note = f"Applied checkout for room {event.room}; room marked dirty with cleaning task."
+        outcome = "stale_ignored"
     else:
-        guest = event.guest_name.strip() if event.guest_name else None
-        conn.execute(
-            """
-            UPDATE rooms
-            SET status = 'occupied',
-                guest_name = ?,
-                arriving_today = 0,
-                skip_cleaning_today = 0,
-                last_booking_event_at = ?,
-                updated_at = ?
-            WHERE room_number = ?
-            """,
-            (guest or "Checked-in Guest", occurred_iso, received_iso, event.room),
+        note = (
+            f"Applied {event.type} for room {event.room} at {occurred_iso}."
         )
-        note = f"Applied check-in for room {event.room}; room marked occupied."
+        outcome = "applied"
 
     conn.execute(
         """
         INSERT INTO booking_events (
-            event_id, event_type, room_number, occurred_at, received_at, outcome, note
-        ) VALUES (?, ?, ?, ?, ?, 'applied', ?)
+            event_id, event_type, room_number, guest_name, occurred_at, received_at, outcome, note
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        (event.event_id, event.type, event.room, occurred_iso, received_iso, note),
+        (event.event_id, event.type, event.room, guest, occurred_iso, received_iso, outcome, note),
     )
+
+    reconcile_room_from_events(conn, event.room)
 
     return BookingEventOut(
         event_id=event.event_id,
@@ -173,6 +200,6 @@ def process_booking_event(
         room_number=event.room,
         occurred_at=occurred_iso,
         received_at=received_iso,
-        outcome="applied",
+        outcome=outcome,
         note=note,
     )

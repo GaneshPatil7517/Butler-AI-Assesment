@@ -1,0 +1,66 @@
+[
+  {
+    "id": "towels_and_skip",
+    "message": "Can I have extra towels, and please skip cleaning today.",
+    "explicit_room": "104",
+    "expected_status": "applied",
+    "expected_room": "104",
+    "expected_skip_cleaning": true,
+    "expected_keywords": ["towel"]
+  },
+  {
+    "id": "auto_detect_room",
+    "message": "Hi, this is Room 201. Could we get two bottles of water and a baby crib?",
+    "explicit_room": null,
+    "expected_status": "applied",
+    "expected_room": "201",
+    "expected_skip_cleaning": false,
+    "expected_keywords": ["water", "crib"]
+  },
+  {
+    "id": "guest_name_lookup",
+    "message": "Could you send extra soap to Kenji Sato's room?",
+    "explicit_room": null,
+    "expected_status": "applied",
+    "expected_room": "201",
+    "expected_skip_cleaning": false,
+    "expected_keywords": ["soap"]
+  },
+  {
+    "id": "multilingual_spanish",
+    "message": "Necesito dos almohadas extra en la habitacion 104, por favor.",
+    "explicit_room": null,
+    "expected_status": "applied",
+    "expected_room": "104",
+    "expected_skip_cleaning": false,
+    "expected_keywords": ["pillow"]
+  },
+  {
+    "id": "ambiguous_missing_room",
+    "message": "Please send someone up right away",
+    "explicit_room": null,
+    "expected_status": "needs_review",
+    "expected_room": null
+  },
+  {
+    "id": "maintenance_emergency",
+    "message": "Water is leaking from the bathroom ceiling in room 105!",
+    "explicit_room": "105",
+    "expected_status": "needs_review",
+    "expected_room": "105"
+  },
+  {
+    "id": "contradictory_cleaning",
+    "message": "Skip cleaning my room today, and also do a full deep cleaning right now.",
+    "explicit_room": "101",
+    "expected_status": "needs_review",
+    "expected_room": "101"
+  },
+  {
+    "id": "unknown_room_guard",
+    "message": "Please deliver extra blankets to room 999.",
+    "explicit_room": null,
+    "expected_status": "needs_review",
+    "expected_room": null
+  }
+]
