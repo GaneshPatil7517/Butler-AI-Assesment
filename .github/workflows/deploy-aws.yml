@@ -1,4 +1,4 @@
-name: Deploy to AWS (ECR + App Runner)
+name: Deploy to AWS EC2
 
 on:
   workflow_dispatch:
@@ -7,43 +7,52 @@ on:
 
 jobs:
   deploy:
-    name: Build, Push to ECR & Deploy App Runner
+    name: Update & Restart Container on EC2
     runs-on: ubuntu-latest
-    # Runs automatically on push only when repository variable ENABLE_AWS_DEPLOY == 'true',
+    # Runs automatically on push only when repository variable ENABLE_EC2_DEPLOY == 'true',
     # or whenever triggered manually via workflow_dispatch.
-    if: github.event_name == 'workflow_dispatch' || vars.ENABLE_AWS_DEPLOY == 'true'
+    if: github.event_name == 'workflow_dispatch' || vars.ENABLE_EC2_DEPLOY == 'true'
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Validate required AWS configuration
+      - name: Validate required EC2 secrets
         run: |
-          if [ -z "${{ secrets.AWS_ACCESS_KEY_ID }}" ] || [ -z "${{ secrets.AWS_SECRET_ACCESS_KEY }}" ] || [ -z "${{ vars.AWS_REGION }}" ] || [ -z "${{ vars.ECR_REPOSITORY }}" ]; then
-            echo "Missing required AWS secrets/variables. See README.md for setup."
+          if [ -z "${{ secrets.EC2_HOST }}" ] || [ -z "${{ secrets.EC2_SSH_KEY }}" ] || [ -z "${{ secrets.GEMINI_API_KEY }}" ]; then
+            echo "Missing EC2_HOST, EC2_SSH_KEY, or GEMINI_API_KEY secret. See README.md."
             exit 1
           fi
 
-      - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-region: ${{ vars.AWS_REGION }}
-
-      - name: Log in to Amazon ECR
-        id: login-ecr
-        uses: aws-actions/amazon-ecr-login@v2
-
-      - name: Build and push Docker image to ECR
+      - name: Deploy over SSH to EC2
         env:
-          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
-          ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
-          IMAGE_TAG: ${{ github.sha }}
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ vars.EC2_USER || 'ubuntu' }}
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-3.5-flash-lite' }}
         run: |
-          docker build -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG -t $ECR_REGISTRY/$ECR_REPOSITORY:latest .
-          docker push $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
-          docker push $ECR_REGISTRY/$ECR_REPOSITORY:latest
+          mkdir -p ~/.ssh
+          printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/ec2_key
+          chmod 600 ~/.ssh/ec2_key
+          ssh-keyscan -H "$EC2_HOST" >> ~/.ssh/known_hosts
 
-      - name: Trigger AWS App Runner deployment (if configured)
-        if: vars.APPRUNNER_SERVICE_ARN != ''
-        run: |
-          aws apprunner start-deployment --service-arn "${{ vars.APPRUNNER_SERVICE_ARN }}"
+          ssh -i ~/.ssh/ec2_key "$EC2_USER@$EC2_HOST" bash -s <<EOF
+            set -euo pipefail
+            cd ~/Butler-AI-Assesment
+            git fetch origin main
+            git reset --hard origin/main
+
+            sudo docker build -t butler-housekeeping .
+            mkdir -p ~/butler-data
+
+            PORT_MAP="80:8080"
+            if systemctl is-active --quiet caddy; then
+              PORT_MAP="127.0.0.1:8080:8080"
+            fi
+
+            sudo docker rm -f butler || true
+            sudo docker run -d --name butler --restart unless-stopped \
+              -p "\$PORT_MAP" \
+              -v ~/butler-data:/app/data \
+              -e DATABASE_PATH=/app/data/housekeeping.db \
+              -e GEMINI_API_KEY="$GEMINI_API_KEY" \
+              -e GEMINI_MODEL="$GEMINI_MODEL" \
+              butler-housekeeping
+          EOF

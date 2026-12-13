@@ -25,6 +25,7 @@ const loadError = ref<string | null>(null)
 const actionBusy = ref(false)
 
 const mobileFilter = ref<'all' | RoomStatus>('all')
+const cleanerFilter = ref<string>('all')
 const selectedRoomNumber = ref<string | null>(null)
 const guestModalOpen = ref(false)
 const reviewModalOpen = ref(false)
@@ -61,15 +62,30 @@ const selectedRoom = computed(
   () => rooms.value.find((r) => r.room_number === selectedRoomNumber.value) ?? null,
 )
 
+const filteredRooms = computed(() => {
+  if (cleanerFilter.value === 'all') return rooms.value
+  if (cleanerFilter.value === 'unassigned') {
+    return rooms.value.filter((r) => !r.assigned_cleaner)
+  }
+  return rooms.value.filter((r) => r.assigned_cleaner === cleanerFilter.value)
+})
+
 const occupiedRooms = computed(() =>
-  rooms.value.filter((r) => r.status === 'occupied'),
+  filteredRooms.value.filter((r) => r.status === 'occupied'),
 )
 const dirtyRooms = computed(() =>
-  rooms.value.filter((r) => r.status === 'dirty'),
+  filteredRooms.value.filter((r) => r.status === 'dirty'),
 )
 const readyRooms = computed(() =>
-  rooms.value.filter((r) => r.status === 'ready'),
+  filteredRooms.value.filter((r) => r.status === 'ready'),
 )
+
+function cleanerRoomCount(name: string): number {
+  if (name === 'unassigned') {
+    return rooms.value.filter((r) => !r.assigned_cleaner).length
+  }
+  return rooms.value.filter((r) => r.assigned_cleaner === name).length
+}
 
 const columns = computed<
   Array<{
@@ -229,6 +245,8 @@ async function handleResetDemo() {
     reviewQueue.value = data.review_queue
     recentEvents.value = data.recent_events
     selectedRoomNumber.value = null
+    cleanerFilter.value = 'all'
+    mobileFilter.value = 'all'
     showToast('Demo board reset to initial 10 rooms')
   } catch (err) {
     showToast(err instanceof Error ? err.message : 'Reset failed.')
@@ -320,7 +338,7 @@ onMounted(() => {
         :class="{ active: mobileFilter === 'all' }"
         @click="mobileFilter = 'all'"
       >
-        All ({{ rooms.length }})
+        All ({{ filteredRooms.length }})
       </button>
       <button
         type="button"
@@ -345,6 +363,42 @@ onMounted(() => {
         @click="mobileFilter = 'ready'"
       >
         Ready ({{ readyRooms.length }})
+      </button>
+    </div>
+
+    <!-- Cleaner ("My Rooms") filter -->
+    <div
+      v-if="!loading && rooms.length > 0"
+      class="cleaner-filter-bar"
+      role="group"
+      aria-label="Filter by cleaner"
+    >
+      <span class="cleaner-filter-label">Staff</span>
+      <button
+        type="button"
+        class="tab-pill"
+        :class="{ active: cleanerFilter === 'all' }"
+        @click="cleanerFilter = 'all'"
+      >
+        All ({{ rooms.length }})
+      </button>
+      <button
+        v-for="cleaner in cleaners"
+        :key="cleaner"
+        type="button"
+        class="tab-pill"
+        :class="{ active: cleanerFilter === cleaner }"
+        @click="cleanerFilter = cleaner"
+      >
+        {{ cleaner }} ({{ cleanerRoomCount(cleaner) }})
+      </button>
+      <button
+        type="button"
+        class="tab-pill"
+        :class="{ active: cleanerFilter === 'unassigned' }"
+        @click="cleanerFilter = 'unassigned'"
+      >
+        Unassigned ({{ cleanerRoomCount('unassigned') }})
       </button>
     </div>
 
